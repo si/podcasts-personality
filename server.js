@@ -35,7 +35,25 @@ const upload = multer({
 
 // PostgreSQL-backed profile storage.
 // Railway injects DATABASE_URL automatically when a Postgres service is added to the project.
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, keepAlive: true });
+
+// An idle connection dropped by the database must not take the process down.
+pool.on('error', (err) => console.error('Idle database connection error:', err.message));
+
+// Retry queries that fail because the connection was dropped (e.g. database waking up).
+const rawQuery = pool.query.bind(pool);
+pool.query = async (text, params) => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rawQuery(text, params);
+    } catch (err) {
+      const dropped = ['ECONNRESET', 'ECONNREFUSED'].includes(err.code) ||
+        /Connection terminated/.test(err.message);
+      if (!dropped || attempt >= 5) throw err;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+    }
+  }
+};
 
 async function initDb() {
   await pool.query(`
@@ -347,15 +365,15 @@ app.post('/api/profiles', async (req, res) => {
     return res.status(400).json({ error: 'podcasts must be a non-empty array' });
   }
 
-  // Generate a unique hash (retry on collision)
-  let hash;
-  let attempts = 0;
-  do {
-    hash = generateHash();
-    attempts++;
-  } while (await hashExists(hash) && attempts < 5);
-
   try {
+    // Generate a unique hash (retry on collision)
+    let hash;
+    let attempts = 0;
+    do {
+      hash = generateHash();
+      attempts++;
+    } while (await hashExists(hash) && attempts < 5);
+
     await saveProfile(hash, podcasts);
     res.json({ hash });
   } catch (err) {
@@ -367,11 +385,16 @@ app.post('/api/profiles', async (req, res) => {
 // Retrieve a profile by hash
 app.get('/api/profiles/:hash', async (req, res) => {
   const { hash } = req.params;
-  const profile = await loadProfile(hash);
-  if (!profile) {
-    return res.status(404).json({ error: 'Profile not found' });
+  try {
+    const profile = await loadProfile(hash);
+    if (!profile) {
+      return res.status(404).json({ error: 'Profile not found' });
+    }
+    res.json(profile);
+  } catch (err) {
+    console.error('Failed to load profile:', err);
+    res.status(500).json({ error: 'Failed to load profile' });
   }
-  res.json(profile);
 });
 
 // Update a profile's name
@@ -387,12 +410,16 @@ app.patch('/api/profiles/:hash', async (req, res) => {
   }
 
   const trimmed = name.trim().slice(0, 100);
-  const updated = await updateProfileName(hash, trimmed);
-  if (!updated) {
-    return res.status(404).json({ error: 'Profile not found' });
+  try {
+    const updated = await updateProfileName(hash, trimmed);
+    if (!updated) {
+      return res.status(404).json({ error: 'Profile not found' });
+    }
+    res.json({ name: trimmed });
+  } catch (err) {
+    console.error('Failed to save name:', err);
+    res.status(500).json({ error: 'Failed to save name' });
   }
-
-  res.json({ name: trimmed });
 });
 
 // Enrich podcast metadata (with 24-hour cache per feed URL)
@@ -408,7 +435,7 @@ app.post('/api/podcasts/enrich', async (req, res) => {
   // Return cached entries immediately; collect URLs that need live fetching
   const toFetch = [];
   for (const url of urls) {
-    const cached = await getCachedPodcast(url);
+    const cached = await getCachedPodcast(url).catch(() => null);
     if (cached && Date.now() - new Date(cached.fetched_at).getTime() < CACHE_TTL_MS) {
       results[url] = formatEnrichedMetadata(cached);
     } else {
